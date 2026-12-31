@@ -421,6 +421,39 @@ fn a_dictation_after_a_call_waits_for_its_recorder_list() {
 }
 
 #[test]
+fn a_fresh_list_on_a_running_node_reuses_the_first_dictation_settle() {
+    const RETURN_MS: u64 = 20;
+    let state = linked_auto();
+    let mut policy = Policy::default();
+    let id = OpenId::default();
+    let listed = |recorders| Fact::Audio(AudioFact::Recorders(recorders));
+    let mut step = |fact, ms| {
+        policy
+            .step(&state, fact, Duration::from_millis(ms))
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Dictation(_)))
+            .collect::<Vec<_>>()
+    };
+    for fact in [
+        Fact::Link(Signal::Up { device: device() }),
+        Fact::Dictation(DictationFact::Armed),
+        Fact::Mic(MicFact::Up(id)),
+        listed(DICTATION),
+    ] {
+        drop(step(fact, 0));
+    }
+    let start = Fact::Mic(MicFact::Recording(id, true));
+    assert_eq!(step(start, 0), [Effect::Dictation(DictationRequest::Mode)]);
+    assert_eq!(step(listed(Recorders::default()), 0), []);
+    assert_eq!(step(listed(DICTATION), RETURN_MS), []);
+    assert_eq!(step(Fact::Tick, MODE_SETTLE_MS - 1), []);
+    assert_eq!(
+        step(Fact::Tick, MODE_SETTLE_MS),
+        [Effect::Dictation(DictationRequest::Start)]
+    );
+}
+
+#[test]
 fn a_call_resumes_with_its_held_list_at_the_deadline() {
     let (mut policy, state) = waiting_for_recorders(CALL, Route::Uplink);
     let deadline = Duration::from_millis(ROUTE_WAIT_MS);
@@ -471,7 +504,7 @@ fn recording_spans(first: Recorders, first_route: Route, second: Recorders, seco
     assert_eq!(policy.edge.deadline(), None, "second list");
 }
 
-fn waiting_for_recorders(first: Recorders, first_route: Route) -> (Policy, State) {
+fn waiting_for_recorders(first: Recorders, first_route: Route) -> (SecondSpan, State) {
     spans(first, first_route, &[])
 }
 
@@ -487,8 +520,35 @@ fn linked_auto() -> State {
     state
 }
 
+/// Runs the following assertions on a clock relative to the second recorder's arrival.
+struct SecondSpan {
+    policy: Policy,
+    since: Duration,
+}
+
+impl SecondSpan {
+    fn step(&mut self, state: &State, fact: Fact, elapsed: Duration) -> Vec<Effect> {
+        self.policy
+            .step(state, fact, self.since.saturating_add(elapsed))
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.policy
+            .deadline()
+            .map(|at| at.saturating_sub(self.since))
+    }
+}
+
+impl std::ops::Deref for SecondSpan {
+    type Target = Policy;
+
+    fn deref(&self) -> &Self::Target {
+        &self.policy
+    }
+}
+
 /// Runs one span on `first`, tells `idle_lists` between the spans, and starts the second span.
-fn spans(first: Recorders, first_route: Route, idle_lists: &[Recorders]) -> (Policy, State) {
+fn spans(first: Recorders, first_route: Route, idle_lists: &[Recorders]) -> (SecondSpan, State) {
     let state = linked_auto();
     let mut policy = Policy::default();
     let id = OpenId::default();
@@ -502,31 +562,31 @@ fn spans(first: Recorders, first_route: Route, idle_lists: &[Recorders]) -> (Pol
     ] {
         drop(policy.step(&state, fact, Duration::ZERO));
     }
-    let wait = Duration::from_millis(ROUTE_WAIT_MS);
-    let mut cells = vec![
-        (
-            "first recorder starts",
-            recording(true),
-            Some(first_route),
-            None,
-        ),
-        ("first recorder leaves", recording(false), None, None),
-    ];
-    for idle in idle_lists {
-        cells.push(("a list while idle", listed(*idle), None, None));
+    drop(policy.step(&state, recording(true), Duration::ZERO));
+    assert_eq!(policy.edge.route(), Some(first_route));
+    drop(policy.step(&state, recording(false), Duration::ZERO));
+    assert_eq!(policy.edge.route(), None);
+
+    // These spans are separate, with both the abort settle and ModeOff guard elapsed.
+    let since = if first_route == Route::Dictation {
+        let settle = Duration::from_millis(MODE_SETTLE_MS);
+        drop(policy.step(&state, Fact::Tick, settle));
+        drop(policy.step(&state, Fact::Tick, settle.saturating_mul(2)));
+        settle.saturating_mul(2)
+    } else {
+        Duration::ZERO
+    };
+    for recorders in idle_lists {
+        drop(policy.step(&state, listed(*recorders), since));
+        assert_eq!(policy.edge.route(), None);
     }
-    cells.push((
-        "second recorder starts before its list",
-        recording(true),
-        None,
-        Some(wait),
-    ));
-    for (cell, fact, route, deadline) in cells {
-        drop(policy.step(&state, fact, Duration::ZERO));
-        assert_eq!(policy.edge.route(), route, "{cell}");
-        assert_eq!(policy.edge.deadline(), deadline, "{cell}");
-    }
-    (policy, state)
+    drop(policy.step(&state, recording(true), since));
+    assert_eq!(policy.edge.route(), None);
+    assert_eq!(
+        policy.edge.deadline(),
+        Some(since.saturating_add(Duration::from_millis(ROUTE_WAIT_MS)))
+    );
+    (SecondSpan { policy, since }, state)
 }
 
 mod bearer;

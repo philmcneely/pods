@@ -8,7 +8,7 @@ use super::reports::report;
 use super::sim::{Answer, Input, Sim, ms};
 use crate::command::tests::level;
 use crate::command::{self, Command, CommandError, NoiseTarget, Outcome};
-use crate::link::{Phase, REPORT_HOLD_MS};
+use crate::link::{Phase, REPORT_HOLD_MS, Signal};
 use crate::state::{Counters, EarDetectionBehavior, State};
 
 const ALLOW_OFF_ON_FRAME: &str = "Send([04, 00, 04, 00, 09, 00, 34, 01, 00, 00, 00])";
@@ -200,6 +200,115 @@ fn a_report_of_another_value_held_back_is_taken_when_the_hold_passes() {
     sim.run_until(ms(100 + REPORT_HOLD_MS));
     assert!(!sim.state.conversational_awareness);
     sim.check_all_tickets_resolved_once();
+}
+
+#[test]
+fn an_echo_during_suspension_preserves_ca_and_a_user_write_wins() {
+    let id = ControlId::CONVERSATIONAL_AWARENESS;
+    for enabled in [false, true] {
+        let mut sim = up_pro3(NoiseMode::Anc);
+        sim.feed(Input::Packet(report(id, 0x01)));
+        sim.machine.set_ca_suspended(true);
+        sim.feed(Input::Packet(report(id, 0x02)));
+        assert!(sim.state.conversational_awareness);
+        assert_eq!(
+            sim.signals.last().map(|(_, signal)| signal),
+            Some(&Signal::ConversationalAwarenessReported {
+                enabled: false,
+                admitted: false,
+            })
+        );
+        assert_eq!(sim.state.counters.conversational_awareness_changes, 0);
+
+        sim.feed(Input::Command(Command::SetConversationalAwareness(enabled)));
+        assert_eq!(sim.state.conversational_awareness, enabled);
+        assert_eq!(sim.state.counters.conversational_awareness_changes, 1);
+        assert_eq!(
+            sim.signals.last().map(|(_, signal)| signal),
+            Some(&Signal::UserConversationalAwareness(enabled))
+        );
+        assert_eq!(sim.outcomes(), [Outcome::Sent]);
+    }
+}
+
+#[test]
+fn the_ca_report_from_opening_is_available_when_the_link_reaches_up() {
+    let mut sim = Sim::new();
+    sim.feed(Input::Up(0));
+    sim.feed(Input::Packet(pods_samples::handshake_ack()));
+    let on = report(ControlId::CONVERSATIONAL_AWARENESS, 0x01);
+    sim.feed(Input::Packet(on));
+    sim.feed(Input::Packet(pods_samples::features_ack()));
+    assert!(sim.state.conversational_awareness);
+    let last: Vec<_> = sim
+        .signals
+        .iter()
+        .rev()
+        .take(2)
+        .map(|(_, signal)| signal)
+        .collect();
+    assert!(matches!(
+        last.as_slice(),
+        [
+            Signal::ConversationalAwarenessReported {
+                enabled: true,
+                admitted: true,
+            },
+            Signal::Up { .. }
+        ]
+    ));
+}
+
+#[test]
+fn restoration_outlasts_the_temporary_off_echo_and_takes_a_later_off() {
+    let id = ControlId::CONVERSATIONAL_AWARENESS;
+    for echoed in [true, false] {
+        let mut sim = up_pro3(NoiseMode::Anc);
+        sim.feed(Input::Packet(report(id, 0x01)));
+        sim.machine.set_ca_suspended(true);
+        sim.machine.hold_restored_ca(sim.now);
+        if echoed {
+            sim.feed(Input::Packet(report(id, 0x02)));
+            assert!(sim.state.conversational_awareness);
+            sim.feed(Input::Packet(report(id, 0x01)));
+        }
+        sim.feed(Input::Packet(report(id, 0x02)));
+        assert_eq!(sim.state.conversational_awareness, !echoed);
+        sim.run_until(ms(REPORT_HOLD_MS));
+        assert!(!sim.state.conversational_awareness);
+        assert_eq!(sim.state.counters.conversational_awareness_changes, 0);
+    }
+}
+
+#[test]
+fn an_off_report_after_a_restore_is_admitted_only_once_the_hold_passes() {
+    let id = ControlId::CONVERSATIONAL_AWARENESS;
+    let mut sim = up_pro3(NoiseMode::Anc);
+    sim.feed(Input::Packet(report(id, 0x01)));
+    sim.machine.set_ca_suspended(true);
+    sim.machine.hold_restored_ca(sim.now);
+    let restored = sim.now;
+    let already = sim.signals.len();
+    sim.feed(Input::Packet(report(id, 0x02)));
+    sim.run_until(restored + ms(REPORT_HOLD_MS - 1));
+    assert!(sim.state.conversational_awareness);
+    sim.run_until(restored + ms(REPORT_HOLD_MS));
+    assert!(!sim.state.conversational_awareness);
+    let told: Vec<_> = sim.signals[already..]
+        .iter()
+        .map(|(at, signal)| (*at, signal.clone()))
+        .collect();
+    let off = |admitted| Signal::ConversationalAwarenessReported {
+        enabled: false,
+        admitted,
+    };
+    assert_eq!(
+        told,
+        [
+            (restored, off(false)),
+            (restored + ms(REPORT_HOLD_MS), off(true))
+        ]
+    );
 }
 
 #[test]

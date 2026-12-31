@@ -27,7 +27,7 @@ use super::super::reader::{Open, RECV_BUFFER_LEN};
 use super::super::{
     CONNECT_THREAD, Connector, DeviceEvent, INPUT_QUEUE, Input, REQUEST_QUEUE, STOP_WAIT_MS,
 };
-use super::super::{drive, queue, stop};
+use super::super::{Saved, drive, queue, stop};
 use super::{
     HANG_LIMIT, REAL_TIME_SLACK, Running, block_on, device, device_up, report, unread_outlets,
     wait_for_state, wait_for_state_async, wire,
@@ -60,7 +60,7 @@ const THREAD_COUNT_TEST: &str =
 const LADDER_ATTEMPTS: usize = 4;
 
 /// Finer than a sleep can wake.
-fn spin(duration: Duration) {
+pub(super) fn spin(duration: Duration) {
     let started = Instant::now();
     while started.elapsed() < duration {
         std::hint::spin_loop();
@@ -418,7 +418,7 @@ fn stop_with_the_link_up_leaves_no_thread() {
             requests,
             connector,
             unread_outlets(),
-            None,
+            Saved::default(),
         ));
         link.send(Input::Device(DeviceEvent::Up(device())))
             .await

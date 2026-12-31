@@ -2,13 +2,17 @@
 
 use std::time::Duration;
 
+use pods_proto::addr::BdAddr;
+use pods_proto::awareness::Awareness;
 use pods_proto::dictation::Event;
 use pods_proto::doap::{STOP_REASON_HOST, STOP_REASON_UNSOLICITED};
 
+use super::ca::{CA_SAVE_WAIT_MS, CA_SUSPEND_SETTLE_MS, CaRequest};
 use super::{
     DOAP_START_ANSWER_MS, DOAP_START_TRIES, DOAP_STOP_ANSWER_MS, DictationFact, DictationRequest,
     INHIBIT_WAIT_MS, MODE_SETTLE_MS,
 };
+use crate::link::Signal;
 use crate::policy::{Effect, Fact};
 use crate::state::MicDictation;
 
@@ -51,8 +55,19 @@ enum Phase {
     Settling {
         since: Duration,
         tried: u32,
+        owed: Option<Stop>,
     },
     Starting {
+        since: Duration,
+        tried: u32,
+        owed: Option<Stop>,
+    },
+    /// The restore record is being saved and the off write has not gone out.
+    SavingCa {
+        since: Duration,
+        tried: u32,
+    },
+    WaitingCa {
         since: Duration,
         tried: u32,
         owed: Option<Stop>,
@@ -70,10 +85,12 @@ enum Phase {
 impl Phase {
     fn deadline(self, inhibit: Inhibit) -> Option<Duration> {
         let (since, wait) = match self {
-            Self::Settling { since, .. } if inhibit != Inhibit::Resolved => {
-                (since, MODE_SETTLE_MS + INHIBIT_WAIT_MS)
-            }
+            Self::Settling {
+                since, owed: None, ..
+            } if inhibit != Inhibit::Resolved => (since, MODE_SETTLE_MS + INHIBIT_WAIT_MS),
             Self::Settling { since, .. } => (since, MODE_SETTLE_MS),
+            Self::SavingCa { since, .. } => (since, CA_SAVE_WAIT_MS),
+            Self::WaitingCa { since, .. } => (since, CA_SUSPEND_SETTLE_MS),
             Self::Starting { since, .. } => (since, DOAP_START_ANSWER_MS),
             Self::Stopping { since } => (since, DOAP_STOP_ANSWER_MS),
             Self::Idle | Self::Streaming { .. } | Self::Spent => return None,
@@ -86,13 +103,15 @@ impl Session {
     pub(super) fn code(&self) -> Option<MicDictation> {
         match self.phase {
             Phase::Idle | Phase::Spent => None,
-            Phase::Settling { .. } | Phase::Starting { owed: None, .. } => {
-                Some(MicDictation::Starting)
-            }
+            Phase::Settling { owed: None, .. }
+            | Phase::SavingCa { .. }
+            | Phase::WaitingCa { owed: None, .. }
+            | Phase::Starting { owed: None, .. } => Some(MicDictation::Starting),
             Phase::Streaming { .. } => Some(MicDictation::Streaming),
-            Phase::Starting { owed: Some(_), .. } | Phase::Stopping { .. } => {
-                Some(MicDictation::Stopping)
-            }
+            Phase::Settling { owed: Some(_), .. }
+            | Phase::WaitingCa { owed: Some(_), .. }
+            | Phase::Starting { owed: Some(_), .. }
+            | Phase::Stopping { .. } => Some(MicDictation::Stopping),
         }
     }
 
@@ -106,6 +125,27 @@ impl Session {
         } else {
             Inhibit::Resolved
         };
+    }
+
+    pub(super) fn mode_sent(&mut self, now: Duration) {
+        if let Phase::Settling { since, .. } = &mut self.phase {
+            *since = now;
+        }
+    }
+
+    /// Asks the clock itself, since a save can end after the deadline and before the tick that acts on it.
+    pub(super) fn waits_for_ca_save(&self, now: Duration) -> bool {
+        matches!(self.phase, Phase::SavingCa { .. }) && self.deadline().is_some_and(|at| now < at)
+    }
+
+    pub(super) fn ca_suspend_sent(&mut self, now: Duration) {
+        if let Phase::SavingCa { tried, .. } = self.phase {
+            self.phase = Phase::WaitingCa {
+                since: now,
+                tried,
+                owed: None,
+            };
+        }
     }
 
     pub(super) fn reset(&mut self, effects: &mut Vec<Effect>) {
@@ -122,6 +162,7 @@ impl Session {
         fact: &Fact,
         now: Duration,
         stop: Option<Stop>,
+        ca_device: Option<BdAddr>,
         effects: &mut Vec<Effect>,
     ) -> bool {
         use DictationFact::{Ended, FirstAudio, PodEvent};
@@ -135,19 +176,52 @@ impl Session {
         let was_spent = matches!(self.phase, Phase::Spent);
         self.phase = match self.phase {
             Phase::Idle | Phase::Spent if stop.is_some() => Phase::Idle,
-            Phase::Settling { .. } if stop.is_some() => mode_off(effects),
-            Phase::Settling { tried, .. } if timed_out => {
-                if self.inhibit == Inhibit::Pending {
-                    log(
-                        effects,
-                        "dictation: logind inhibitor timed out, starting without it",
-                    );
-                    self.inhibit = Inhibit::TimedOut;
+            Phase::Settling { since, tried, owed } => {
+                let (tried, owed) = rejoin(tried, owed, stop, 1);
+                let settling = Phase::Settling { since, tried, owed };
+                let due = settling.deadline(self.inhibit).is_some_and(|at| now >= at);
+                if matches!(stop, Some(Stop::Sleep)) || (due && owed.is_some()) {
+                    mode_off(effects)
+                } else if due {
+                    if self.inhibit == Inhibit::Pending {
+                        log(
+                            effects,
+                            "dictation: logind inhibitor timed out, starting without it",
+                        );
+                        self.inhibit = Inhibit::TimedOut;
+                    }
+                    send_start(tried, now, effects)
+                } else {
+                    settling
                 }
-                send_start(tried, now, effects)
             }
             Phase::Starting { since, tried, owed } => {
-                Self::starting(since, tried, owed.or(stop), told, now, effects)
+                Self::starting(since, tried, owed.or(stop), told, now, ca_device, effects)
+            }
+            Phase::SavingCa { .. } if stop.is_some() => mode_off(effects),
+            Phase::SavingCa { tried, .. } if timed_out || ends_ca_save(fact) => {
+                leave_ca_on(tried, timed_out, now, effects)
+            }
+            Phase::WaitingCa { since, tried, owed } => {
+                let (tried, owed) = rejoin(tried, owed, stop, 0);
+                if timed_out
+                    || matches!(
+                        fact,
+                        Fact::Link(
+                            Signal::Awareness(Awareness::Disabled)
+                                | Signal::UserConversationalAwareness(_)
+                        )
+                    )
+                    || matches!(stop, Some(Stop::Exit | Stop::Sleep))
+                {
+                    if owed.is_some() {
+                        mode_off(effects)
+                    } else {
+                        mode_on(tried.saturating_add(1), now, effects)
+                    }
+                } else {
+                    Phase::WaitingCa { since, tried, owed }
+                }
             }
             Phase::Streaming { tried, .. }
                 if matches!(told, Some(Ended | PodEvent(Event::SiriCancel))) =>
@@ -175,7 +249,7 @@ impl Session {
                 mode_off(effects)
             }
             phase @ (Phase::Idle
-            | Phase::Settling { .. }
+            | Phase::SavingCa { .. }
             | Phase::Streaming { .. }
             | Phase::Stopping { .. }
             | Phase::Spent) => phase,
@@ -194,6 +268,7 @@ impl Session {
         owed: Option<Stop>,
         told: Option<&DictationFact>,
         now: Duration,
+        ca_device: Option<BdAddr>,
         effects: &mut Vec<Effect>,
     ) -> Phase {
         use DictationFact::{Answered, FirstAudio, Refused};
@@ -225,6 +300,19 @@ impl Session {
                     mode_off(effects);
                     Phase::Spent
                 }
+            }
+            Some(Refused {
+                reason: STOP_REASON_UNSOLICITED,
+            }) if owed.is_none()
+                && tried < DOAP_START_TRIES
+                && let Some(device) = ca_device =>
+            {
+                log(
+                    effects,
+                    "dictation: refused with conversational awareness on",
+                );
+                effects.push(Effect::ConversationalAwareness(CaRequest::Suspend(device)));
+                Phase::SavingCa { since: now, tried }
             }
             Some(Refused {
                 reason: STOP_REASON_UNSOLICITED,
@@ -270,6 +358,30 @@ impl Session {
     }
 }
 
+/// The save failed, or CA was switched by somebody else before the off write went out.
+fn ends_ca_save(fact: &Fact) -> bool {
+    matches!(
+        fact,
+        Fact::Link(
+            Signal::Awareness(Awareness::Disabled)
+                | Signal::UserConversationalAwareness(_)
+                | Signal::ConversationalAwarenessReported {
+                    enabled: false,
+                    admitted: true,
+                }
+        ) | Fact::Dictation(DictationFact::CaSuspendFailed)
+    )
+}
+
+// Only a recorder departure is revocable before START, and a new span gets fresh tries.
+fn rejoin(tried: u32, owed: Option<Stop>, stop: Option<Stop>, fresh: u32) -> (u32, Option<Stop>) {
+    match (owed, stop) {
+        (Some(Stop::Left), None) => (fresh, None),
+        (Some(Stop::Left), Some(stop)) => (tried, Some(stop)),
+        _ => (tried, owed.or(stop)),
+    }
+}
+
 fn request(effects: &mut Vec<Effect>, request: DictationRequest) {
     effects.push(Effect::Dictation(request));
 }
@@ -280,7 +392,21 @@ fn log(effects: &mut Vec<Effect>, line: impl Into<String>) {
 
 fn mode_on(tried: u32, now: Duration, effects: &mut Vec<Effect>) -> Phase {
     request(effects, DictationRequest::Mode);
-    Phase::Settling { since: now, tried }
+    Phase::Settling {
+        since: now,
+        tried,
+        owed: None,
+    }
+}
+
+fn leave_ca_on(tried: u32, late: bool, now: Duration, effects: &mut Vec<Effect>) -> Phase {
+    if late {
+        log(
+            effects,
+            "dictation: the CA restore record is not saved yet, going on without it",
+        );
+    }
+    mode_on(tried.saturating_add(1), now, effects)
 }
 
 fn mode_off(effects: &mut Vec<Effect>) -> Phase {

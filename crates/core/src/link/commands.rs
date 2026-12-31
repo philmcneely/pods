@@ -6,7 +6,7 @@ use pods_proto::control::{ControlCommand, ControlId};
 use pods_proto::model::Capabilities;
 use pods_proto::noise::NoiseMode;
 
-use super::{Action, Event, Machine, Ticket, after, raise, resolve};
+use super::{Action, Event, Machine, Signal, Ticket, after, raise, resolve};
 use crate::command::{self, AdaptiveLevel, Command, CommandError, NoiseTarget, Outcome};
 use crate::state::{Counters, State};
 
@@ -110,6 +110,8 @@ pub(super) struct ChannelSettings {
     pub(super) noise_known: bool,
     /// `ALLOW_OFF_OPTION` (0x34) was reported enabled or written enabled on this channel.
     pub(super) off_option_enabled: bool,
+    pub(super) ca_suspended: bool,
+    pub(super) ca_reported: Option<bool>,
     /// One per entry of `HELD`, in its order.
     holds: [Option<Hold>; HELD.len()],
 }
@@ -189,6 +191,27 @@ enum Handling {
 }
 
 impl Machine {
+    /// Holds logical CA on while the switch is temporarily off.
+    pub fn set_ca_suspended(&mut self, suspended: bool) {
+        self.channel_settings.ca_suspended = suspended;
+        if suspended
+            && let Some(slot) = self
+                .channel_settings
+                .slot(ControlId::CONVERSATIONAL_AWARENESS)
+        {
+            *slot = None;
+        }
+    }
+
+    /// Holds CA on after restoration against a delayed report of the temporary off write.
+    pub fn hold_restored_ca(&mut self, now: Duration) {
+        self.set_ca_suspended(false);
+        self.channel_settings.start(
+            Setting::ConversationalAwareness(true),
+            after(now, REPORT_HOLD_MS),
+        );
+    }
+
     /// A command in `Up`: refused, answered as without a link, or written and answered in the next step.
     pub(super) fn command(
         &mut self,
@@ -237,7 +260,12 @@ impl Machine {
         }
         settings.show(state, written.setting);
         settings.start(written.setting, after(written.at, REPORT_HOLD_MS));
-        vec![resolve(written.ticket, Outcome::Sent)]
+        let mut actions = vec![resolve(written.ticket, Outcome::Sent)];
+        if let Setting::ConversationalAwareness(enabled) = written.setting {
+            settings.ca_suspended = false;
+            actions.push(Action::Signal(Signal::UserConversationalAwareness(enabled)));
+        }
+        actions
     }
 
     pub(super) fn written_deadline(&self) -> Option<Duration> {

@@ -435,7 +435,7 @@ fn session_table(cells: impl IntoIterator<Item = SessionCell>) {
     for (ms, fact, why, status, request, gives_up) in cells {
         let mut effects = Vec::new();
         assert_eq!(
-            session.step(&fact, Duration::from_millis(ms), why, &mut effects),
+            session.step(&fact, Duration::from_millis(ms), why, None, &mut effects),
             gives_up,
             "at {ms} ms"
         );
@@ -456,7 +456,13 @@ fn session_table(cells: impl IntoIterator<Item = SessionCell>) {
 
 fn tick_session(session: &mut Session, ms: u64, stop: Option<Stop>) -> Vec<Effect> {
     let mut effects = Vec::new();
-    assert!(!session.step(&Fact::Tick, Duration::from_millis(ms), stop, &mut effects));
+    assert!(!session.step(
+        &Fact::Tick,
+        Duration::from_millis(ms),
+        stop,
+        None,
+        &mut effects
+    ));
     effects
 }
 
@@ -468,6 +474,36 @@ fn settling_with_pending_inhibitor() -> Session {
     );
     session.set_inhibit_pending(true);
     session
+}
+
+#[test]
+fn aborted_settling_waits_for_mode_settle_before_mode_off() {
+    for stop in [Stop::Left, Stop::Exit] {
+        const SENT_AT: u64 = 5;
+        const ABORT_AT: u64 = SENT_AT + 43;
+        const SETTLED_AT: u64 = SENT_AT + MODE_SETTLE_MS;
+        let mut session = settling_with_pending_inhibitor();
+        session.mode_sent(Duration::from_millis(SENT_AT));
+        assert_eq!(tick_session(&mut session, ABORT_AT, Some(stop)), []);
+        assert_eq!(session.deadline(), Some(Duration::from_millis(SETTLED_AT)));
+        assert_eq!(tick_session(&mut session, SETTLED_AT - 1, None), []);
+        assert_eq!(
+            tick_session(&mut session, SETTLED_AT, Some(stop)),
+            [Effect::Dictation(DictationRequest::ModeOff)]
+        );
+        assert_eq!(session.code(), None);
+    }
+}
+
+#[test]
+fn sleep_flushes_a_settling_session_without_starting_it() {
+    let mut session = settling_with_pending_inhibitor();
+    assert_eq!(tick_session(&mut session, 40, Some(Stop::Left)), []);
+    assert_eq!(
+        tick_session(&mut session, 41, Some(Stop::Sleep)),
+        [Effect::Dictation(DictationRequest::ModeOff)]
+    );
+    assert_eq!(session.deadline(), None);
 }
 
 #[test]
@@ -514,7 +550,13 @@ fn an_unresolved_inhibitor_starts_at_the_bound_and_logs_once_across_a_retry() {
         reason: pods_proto::doap::STOP_REASON_UNSOLICITED,
     });
     let mut effects = Vec::new();
-    session.step(&refused, Duration::from_millis(RETRY), None, &mut effects);
+    session.step(
+        &refused,
+        Duration::from_millis(RETRY),
+        None,
+        None,
+        &mut effects,
+    );
     assert!(effects.contains(&Effect::Dictation(DictationRequest::Mode)));
     assert_eq!(tick_session(&mut session, RETRY + BOUND - 1, None), []);
     let effects = tick_session(&mut session, RETRY + BOUND, None);
@@ -732,11 +774,11 @@ fn a_refusal_with_another_reason_is_logged() {
     let settled = Duration::from_millis(MODE_SETTLE_MS);
     let mut session = Session::default();
     let mut effects = Vec::new();
-    session.step(&Fact::Tick, Duration::ZERO, None, &mut effects);
-    session.step(&Fact::Tick, settled, None, &mut effects);
+    session.step(&Fact::Tick, Duration::ZERO, None, None, &mut effects);
+    session.step(&Fact::Tick, settled, None, None, &mut effects);
     effects.clear();
     let fact = Fact::Dictation(DictationFact::Refused { reason: REASON });
-    assert!(!session.step(&fact, settled, None, &mut effects));
+    assert!(!session.step(&fact, settled, None, None, &mut effects));
     assert_eq!(session.code(), Some(MicDictation::Starting));
     assert_eq!(
         effects,
@@ -744,4 +786,5 @@ fn a_refusal_with_another_reason_is_logged() {
     );
 }
 
+mod ca;
 mod fallback;
